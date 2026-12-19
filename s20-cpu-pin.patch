@@ -1,0 +1,121 @@
+diff --git a/app/src/dev/idroid/panel/FirmwareInstall.java b/app/src/dev/idroid/panel/FirmwareInstall.java
+index 0817864..13be9f6 100644
+--- a/app/src/dev/idroid/panel/FirmwareInstall.java
++++ b/app/src/dev/idroid/panel/FirmwareInstall.java
+@@ -114,11 +114,11 @@ final class FirmwareInstall {
+         File socketPath = local == null ? null : new File(home, "ipsw-" + UUID.randomUUID().toString().substring(0, 12) + ".sock");
+         try (ParcelFileDescriptor fd = local == null ? null : context.getContentResolver().openFileDescriptor(local, "r")) {
+             if (local != null && fd == null) throw new IOException("Cannot open local IPSW");
+-            ProcessBuilder b = new ProcessBuilder(libs + "/libfwprep.so", "install",
++            ProcessBuilder b = new ProcessBuilder(Pin.wrap(libs + "/libfwprep.so", "install",
+                     "-firmware", FirmwareDownload.dir(context).getPath(),
+                     "-root", staging.getPath(),
+                     "-ikernel", libs + "/libikernel.so",
+-                    "-device", device.model)
++                    "-device", device.model))
+                     .directory(home)
+                     .redirectError(new File(home, "fwprep.log"));
+             if (fd != null) {
+diff --git a/app/src/dev/idroid/panel/GuestFiles.java b/app/src/dev/idroid/panel/GuestFiles.java
+index 4b0c364..90bb6f8 100644
+--- a/app/src/dev/idroid/panel/GuestFiles.java
++++ b/app/src/dev/idroid/panel/GuestFiles.java
+@@ -188,7 +188,7 @@ final class GuestFiles {
+         File extractLog = new File(home, "fwprep-cryptex.log");
+         try {
+             cryptexesDir.mkdirs();
+-            Process p = new ProcessBuilder(fwprep.getPath(), "extract", dmg.getPath(), staging.getPath())
++            Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "extract", dmg.getPath(), staging.getPath()))
+                     .redirectErrorStream(true)
+                     .redirectOutput(extractLog)
+                     .start();
+@@ -316,8 +316,8 @@ final class GuestFiles {
+             }
+             if (lenses.length() == 0) return;
+             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+-            Process p = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
+-                    new File(staging, "ISP.mediacapture").getPath(), inventory.getPath())
++            Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "camera", root.getPath(),
++                    new File(staging, "ISP.mediacapture").getPath(), inventory.getPath()))
+                     .redirectErrorStream(true)
+                     .redirectOutput(new File(c.getFilesDir(), "fwprep-camera.log")).start();
+             if (!BootWait.exited(p, 30)) {
+@@ -382,6 +382,7 @@ final class GuestFiles {
+         java.util.List<String> cmd = new java.util.ArrayList<>(
+                 Arrays.asList(fwprep.getPath(), "registry", "-root", root.getPath()));
+         if (tree.exists()) cmd.add(tree.getPath());
++        Pin.wrap(cmd);  // S20: off the M5 cores (#1961)
+         try {
+             Process p = new ProcessBuilder(cmd)
+                     .redirectErrorStream(true)
+@@ -446,6 +447,7 @@ final class GuestFiles {
+                 command.add("-island-fill");
+                 command.add(islandFill);
+             }
++            Pin.wrap(command);  // S20: off the M5 cores (#1961)
+             Process p = new ProcessBuilder(command)
+                     .redirectErrorStream(true)
+                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
+diff --git a/app/src/dev/idroid/panel/Kernel.java b/app/src/dev/idroid/panel/Kernel.java
+index 1028c25..71506bd 100644
+--- a/app/src/dev/idroid/panel/Kernel.java
++++ b/app/src/dev/idroid/panel/Kernel.java
+@@ -305,6 +305,7 @@ final class Kernel {
+         }
+         try {
+             LogShare.beforeBoot(home);
++            Pin.wrap(cmd);  // S20: keep ikernel and its guests off the M5 cores (#1961)
+             process = new ProcessBuilder(cmd)
+                     .directory(home)
+                     .redirectErrorStream(true)
+diff --git a/app/src/dev/idroid/panel/Locales.java b/app/src/dev/idroid/panel/Locales.java
+index db95567..3cdf894 100644
+--- a/app/src/dev/idroid/panel/Locales.java
++++ b/app/src/dev/idroid/panel/Locales.java
+@@ -112,6 +112,7 @@ final class Locales {
+ 
+     private static void run(List<String> cmd, ProcessBuilder.Redirect log) {
+         try {
++            Pin.wrap(cmd);  // S20: off the M5 cores (#1961)
+             Process p = new ProcessBuilder(cmd)
+                     .redirectErrorStream(true)
+                     .redirectOutput(log)
+diff --git a/app/src/dev/idroid/panel/Pin.java b/app/src/dev/idroid/panel/Pin.java
+new file mode 100644
+index 0000000..3323a35
+--- /dev/null
++++ b/app/src/dev/idroid/panel/Pin.java
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package dev.idroid.panel;
++
++/**
++ * S20/Exynos 990 build (tracks tiann/iDroid#1961): the Mongoose-M5 cores (CPU 6-7)
++ * fault ikernel's guests and fwprep when they run on them. Pin the native helpers
++ * to the safe cores 0-5; every child they spawn inherits the mask.
++ */
++final class Pin {
++    private static final String TASKSET = "/system/bin/taskset";
++    private static final String MASK = "3f";
++
++    private Pin() { }
++
++    /** Prepends taskset to a command list in place, when taskset exists. */
++    static java.util.List<String> wrap(java.util.List<String> cmd) {
++        if (!new java.io.File(TASKSET).exists()) return cmd;
++        cmd.add(0, TASKSET);
++        cmd.add(1, MASK);
++        return cmd;
++    }
++
++    /** Prepends taskset to varargs arguments. */
++    static String[] wrap(String... cmd) {
++        if (!new java.io.File(TASKSET).exists()) return cmd;
++        String[] out = new String[cmd.length + 2];
++        out[0] = TASKSET;
++        out[1] = MASK;
++        System.arraycopy(cmd, 0, out, 2, cmd.length);
++        return out;
++    }
++}
+\ No newline at end of file
